@@ -111,7 +111,11 @@ export interface HostOptions extends Options {
 export type Data = string | NodeJS.ArrayBufferView | ArrayBuffer;
 
 export interface SocketEvents {
-	/** One complete message. The Buffer is owned by the listener. */
+	/**
+	 * One complete message. The Buffer is owned by the listener. A listener may
+	 * return a promise (be `async`): the message then keeps counting toward
+	 * `highWaterMark` until it settles, so slow async handling backpressures the peer.
+	 */
 	message: [data: Buffer];
 	/** The connection ended. Fires exactly once. `hadError` is false for a regular close. */
 	close: [reason: ErrorCode, hadError: boolean];
@@ -135,16 +139,9 @@ export declare class Socket extends EventEmitter<SocketEvents> {
 	/** Queue one message assembled from several parts. Same results as `send()`. */
 	sendv(parts: readonly Data[]): boolean;
 	/**
-	 * Stop emitting `'message'` and stop reading from the peer, whose sends then back
-	 * up. Messages already received wait for `resume()`; a remote close is reported
-	 * after them. `close()` while paused drops them and reports `'close'` right away.
+	 * Bytes of received messages waiting to be emitted, plus those whose listener
+	 * returned a promise that has not settled yet (size + 64 each).
 	 */
-	pause(): this;
-	/** Emit `'message'` again, starting with the messages that waited. */
-	resume(): this;
-	/** True between `pause()` and `resume()`. */
-	isPaused(): boolean;
-	/** Bytes of received messages waiting to be emitted (size + 64 each). */
 	readonly receiveQueueBytes: number;
 	/** Close the connection; `'close'` follows asynchronously. */
 	close(): this;

@@ -44,6 +44,7 @@ SPDX-License-Identifier: BSD-3-Clause
 #include <optional>
 #include <thread>
 #include <vector>
+#include "common/receive_flow.hpp"
 #include "common/spin.hpp"
 
 namespace nb = nanobind;
@@ -380,22 +381,21 @@ namespace {
 
 		// Flow state; flow_lock orders pause()/resume() calls on the native socket.
 		std::mutex        flow_lock;
-		bool              user_paused = false; // pause()
 		std::atomic<bool> native_paused{false};
 
-		// Pause the native socket while the user paused or the recv() queue is at
-		// the high-water mark, resume it otherwise. Never with queue.lock held.
+		// Pause the native socket while the recv() queue is at the high-water mark,
+		// resume it otherwise. Never with queue.lock held.
 		void update_flow()
 		{
 			std::lock_guard<std::mutex> l(flow_lock);
-			bool want = user_paused || queue.bytes.load(std::memory_order_acquire) >= high_water.load(std::memory_order_relaxed);
+			bool want = queue.bytes.load(std::memory_order_acquire) >= high_water.load(std::memory_order_relaxed);
 			if (want == native_paused.load(std::memory_order_relaxed) || !sock)
 				return;
 			native_paused.store(want, std::memory_order_relaxed);
 			if (want)
-				sock->pause();
+				datapath::detail::receive_flow::pause(*sock);
 			else
-				sock->resume();
+				datapath::detail::receive_flow::resume(*sock);
 		}
 
 		// After taking from the queue: resume reading if it went below the mark.
@@ -403,15 +403,6 @@ namespace {
 		{
 			if (native_paused.load(std::memory_order_relaxed))
 				update_flow();
-		}
-
-		void set_paused(bool on)
-		{
-			{
-				std::lock_guard<std::mutex> l(flow_lock);
-				user_paused = on;
-			}
-			update_flow();
 		}
 
 		py_socket(std::shared_ptr<datapath::socket> s, nb::handle ctx) : sock(std::move(s)), context(nb::borrow(ctx))
@@ -1106,12 +1097,6 @@ NB_MODULE(_core, m)
 			"Bytes that may wait for recv() before the socket stops reading from the peer\n"
 			"(each message counts its size plus 64). The peer's sends then back up and\n"
 			"fail with WouldBlockError. Default 1 MiB.")
-		.def(
-			"pause", [](py_socket& s) { s.set_paused(true); },
-			"Stop reading from the peer; its sends back up. Messages already received\n"
-			"can still be taken with recv(), and callbacks stop after the current one.")
-		.def(
-			"resume", [](py_socket& s) { s.set_paused(false); }, "Read from the peer again after pause().")
 		.def_prop_rw(
 			"recv_spin_us", [](py_socket& s) { return int64_t(s.recv_spin.count()); },
 			[](py_socket& s, int64_t us) { s.recv_spin = spin_from(us); },

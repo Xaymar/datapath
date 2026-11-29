@@ -44,7 +44,7 @@ set_target_properties(datapath_node PROPERTIES
 	CXX_STANDARD_REQUIRED ON
 	CXX_VISIBILITY_PRESET hidden
 )
-target_include_directories(datapath_node PRIVATE ${CMAKE_JS_INC} "${NODE_ADDON_API_DIR}")
+target_include_directories(datapath_node PRIVATE ${CMAKE_JS_INC} "${NODE_ADDON_API_DIR}" "${DATAPATH_SOURCE_DIR}/source")
 # NODE_API_SWALLOW_UNTHROWABLE_EXCEPTIONS: while a worker is being terminated
 # (Node 18 and older) napi calls fail and the resulting Napi::Error cannot be
 # rethrown into JS, which would std::terminate() the whole process.

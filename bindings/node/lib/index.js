@@ -90,7 +90,6 @@ class Socket extends EventEmitter {
 	#native;
 	#open = true;
 	#reading = false;
-	#paused = false;
 
 	/** @internal Created by connect() and Server; not for direct use. */
 	constructor(nativeSocket, highWaterMark) {
@@ -110,7 +109,7 @@ class Socket extends EventEmitter {
 		});
 		this.#native.attach((kind, payload) => {
 			if (kind === EV_MESSAGE) {
-				this.emit('message', payload);
+				this.#deliver(payload);
 			} else if (kind === EV_DRAIN) {
 				this.emit('drain');
 			} else if (kind === EV_CLOSE) {
@@ -119,6 +118,29 @@ class Socket extends EventEmitter {
 				this.emit('close', reason, payload !== codes.Closed);
 			}
 		});
+	}
+
+	// Like emit('message'), but a listener that returns a promise keeps the
+	// message counting toward the high-water mark until the promise settles, so
+	// async handlers get backpressure too. A rejection still surfaces as an
+	// unhandled rejection, as it would with emit().
+	#deliver(data) {
+		const listeners = this.rawListeners('message');
+		for (let i = 0; i < listeners.length; i++) {
+			const result = Reflect.apply(listeners[i], this, [data]);
+			if (result !== null && typeof result === 'object' && typeof result.then === 'function') {
+				const size = data.length;
+				const native = this.#native;
+				native.retain(size);
+				let released = false;
+				const release = () => {
+					if (released) return;
+					released = true;
+					native.release(size);
+				};
+				Promise.resolve(result).finally(release);
+			}
+		}
 	}
 
 	/**
@@ -141,35 +163,9 @@ class Socket extends EventEmitter {
 	}
 
 	/**
-	 * Stop emitting 'message' events and stop reading from the peer, whose sends
-	 * then back up. Messages already received wait for resume().
-	 */
-	pause() {
-		if (!this.#paused) {
-			this.#paused = true;
-			if (this.#open) this.#native.pause();
-		}
-		return this;
-	}
-
-	/** Emit 'message' events again, starting with those that waited. */
-	resume() {
-		if (this.#paused) {
-			this.#paused = false;
-			if (this.#open) this.#native.resume();
-		}
-		return this;
-	}
-
-	/** True between pause() and resume(). */
-	isPaused() {
-		return this.#paused;
-	}
-
-	/**
-	 * Bytes of received messages waiting to be emitted (each message counts its
-	 * size plus a small fixed overhead). Reading stops while this is at or above
-	 * the high-water mark.
+	 * Bytes of received messages waiting to be emitted or held by a pending
+	 * listener promise (each message counts its size plus a small fixed
+	 * overhead). Reading stops while this is at or above the high-water mark.
 	 */
 	get receiveQueueBytes() {
 		return this.#native.queuedBytes();

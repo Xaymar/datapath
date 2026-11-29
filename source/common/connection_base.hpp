@@ -41,7 +41,7 @@ namespace datapath { namespace detail {
 		std::atomic<bool>                _armed{false};
 		std::atomic<bool>                _close_fired{false};
 		std::atomic<int32_t>             _reason{int32_t(datapath::error::Closed)};
-		// Receiving paused by the user.
+		// Receiving paused (detail::receive_flow, used by the bindings).
 		std::atomic<bool>                _paused{false};
 		// The read chain stopped because of _paused; whoever clears it restarts it.
 		std::atomic<bool>                _stalled{false};

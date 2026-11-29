@@ -23,8 +23,9 @@ SPDX-License-Identifier: BSD-3-Clause
 // native socket, which stops reading from the peer; its sends then back up and
 // return WouldBlock to it. The JS thread resumes reading once it has dispatched
 // them. A peer that sends faster than JavaScript handles messages therefore
-// cannot grow this process's memory without bound. socket.pause() holds
-// 'message' events (and reading) until socket.resume().
+// cannot grow this process's memory without bound. A message whose 'message'
+// listener returned a promise keeps counting (socket.retain/release) until
+// that promise settles.
 
 #include <atomic>
 #include <cstring>
@@ -35,6 +36,7 @@ SPDX-License-Identifier: BSD-3-Clause
 #include <string>
 #include <utility>
 #include <vector>
+#include "common/receive_flow.hpp"
 
 namespace {
 	enum class event_kind : int32_t {
@@ -80,10 +82,6 @@ namespace {
 		bool _live = false;
 		// No more events are accepted (released or torn down).
 		bool                     _done = false;
-		// Message events are held back (socket.pause()); other events still go.
-		bool                     _hold = false;
-		// Held messages are dropped (closed locally while paused).
-		bool                     _drop_held = false;
 		napi_threadsafe_function _tsfn = nullptr;
 
 		static void call_js(napi_env env, napi_value js_cb, void* context, void* /*data*/)
@@ -119,72 +117,27 @@ namespace {
 			}
 			napi_value recv;
 			napi_get_undefined(env, &recv);
-			// Messages held back by pause(), and everything after them except
-			// 'drain' (which is about sending and may overtake), in order.
-			std::vector<event> kept;
-			size_t             i = 0;
-			for (; i < batch.size(); i++) {
-				event& ev = batch[i];
-				if (ev.kind != event_kind::Drain) {
-					bool hold, drop;
-					{
-						std::lock_guard<std::mutex> l(_lock);
-						hold = _hold;
-						drop = _drop_held;
-					}
-					if (hold && drop && ev.kind == event_kind::Message) {
-						dropped(ev);
-						continue;
-					}
-					if ((hold && ev.kind == event_kind::Message) || !kept.empty()) {
-						kept.push_back(std::move(ev));
-						continue;
-					}
-				}
+			for (size_t i = 0; i < batch.size(); i++) {
 				napi_handle_scope scope;
 				napi_open_handle_scope(env, &scope);
-				bool ok = dispatch(env, js_cb, recv, ev);
+				bool ok = dispatch(env, js_cb, recv, batch[i]);
 				napi_close_handle_scope(env, scope);
 				if (!ok) {
 					// A listener threw. Keep the remaining events for the next
 					// wake-up and let Node report the exception.
-					i++;
+					std::lock_guard<std::mutex> l(_lock);
+					if (_done)
+						return; // released by a close event of this batch
+					_events.insert(_events.begin(), std::make_move_iterator(batch.begin() + i + 1),
+								   std::make_move_iterator(batch.end()));
+					if (!_events.empty() && _live) {
+						_signaled = true;
+						napi_call_threadsafe_function(_tsfn, nullptr, napi_tsfn_nonblocking);
+					}
 					break;
 				}
 			}
-			{
-				std::lock_guard<std::mutex> l(_lock);
-				if (_done)
-					return; // released by a close event of this batch
-				kept.insert(kept.end(), std::make_move_iterator(batch.begin() + i),
-							std::make_move_iterator(batch.end()));
-				_events.insert(_events.begin(), std::make_move_iterator(kept.begin()),
-							   std::make_move_iterator(kept.end()));
-				// Resumed meanwhile, or a listener threw: go again. Held messages
-				// wait for resume() to signal.
-				signal_locked();
-			}
 			after_drain();
-		}
-
-		// Whether a drain would dispatch anything now.
-		bool dispatchable_locked() const
-		{
-			if (!_hold || _drop_held)
-				return !_events.empty();
-			for (auto& ev : _events)
-				if (ev.kind == event_kind::Drain)
-					return true;
-			return !_events.empty() && _events.front().kind != event_kind::Message;
-		}
-
-		// Wake the JS thread if events wait (after the hold was lifted).
-		void signal_locked()
-		{
-			if (_live && !_signaled && dispatchable_locked()) {
-				_signaled = true;
-				napi_call_threadsafe_function(_tsfn, nullptr, napi_tsfn_nonblocking);
-			}
 		}
 
 		protected:
@@ -193,29 +146,8 @@ namespace {
 		virtual void on_finalize() {}
 		// JS thread, after a batch was dispatched.
 		virtual void after_drain() {}
-		// JS thread: a held message was dropped without dispatch.
-		virtual void dropped(event&) {}
-
 		public:
 		virtual ~channel() = default;
-
-		// JS thread: hold back or release message events.
-		void hold(bool on)
-		{
-			std::lock_guard<std::mutex> l(_lock);
-			_hold = on;
-			if (!on)
-				signal_locked();
-		}
-
-		// JS thread, closing locally: messages held by pause() are dropped so that
-		// 'close' is not stuck behind them.
-		void drop_held()
-		{
-			std::lock_guard<std::mutex> l(_lock);
-			_drop_held = true;
-			signal_locked();
-		}
 
 		// Any thread. Returns false when the event was dropped.
 		bool push(event&& ev)
@@ -223,11 +155,8 @@ namespace {
 			std::lock_guard<std::mutex> l(_lock);
 			if (_done)
 				return false;
-			bool held = _hold && ev.kind == event_kind::Message;
 			_events.push_back(std::move(ev));
-			if (held)
-				return true; // resume() signals
-			if (_live && !_signaled && (!_hold || dispatchable_locked())) {
+			if (_live && !_signaled) {
 				_signaled = true;
 				napi_call_threadsafe_function(_tsfn, nullptr, napi_tsfn_nonblocking);
 			}
@@ -300,23 +229,21 @@ namespace {
 		private:
 		// Flow state; flow_lock orders pause()/resume() calls on the native socket.
 		std::mutex flow_lock;
-		bool       user_paused   = false; // socket.pause()
 		bool       native_paused = false; // sock->pause() is in effect
 
-		// Pause the native socket while the user paused or the queue is at the
-		// high-water mark; resume it otherwise.
+		// Pause the native socket while the queue (including messages whose
+		// listener promise is pending) is at the high-water mark; resume it otherwise.
 		void update_flow()
 		{
 			std::lock_guard<std::mutex> l(flow_lock);
-			bool want = user_paused
-						|| queued.load(std::memory_order_acquire) >= high_water.load(std::memory_order_relaxed);
+			bool want = queued.load(std::memory_order_acquire) >= high_water.load(std::memory_order_relaxed);
 			if (want == native_paused)
 				return;
 			native_paused = want;
 			if (want)
-				sock->pause();
+				datapath::detail::receive_flow::pause(*sock);
 			else
-				sock->resume();
+				datapath::detail::receive_flow::resume(*sock);
 		}
 
 		public:
@@ -375,26 +302,19 @@ namespace {
 			});
 		}
 
-		// JS thread: socket.pause() / socket.resume().
-		void set_paused(bool on)
+		// JS thread: a 'message' listener returned a promise for a message of
+		// `size` bytes. Its bytes count toward the high-water mark until
+		// release_retained(); after_drain() applies the new total.
+		void retain(size_t size)
 		{
-			{
-				std::lock_guard<std::mutex> l(flow_lock);
-				user_paused = on;
-			}
-			if (on) {
-				hold(true);
-				update_flow();
-			} else {
-				update_flow();
-				hold(false);
-			}
+			queued.fetch_add(size + message_overhead, std::memory_order_acq_rel);
 		}
 
-		// JS thread, before closing locally.
-		void closing()
+		void release_retained(size_t size)
 		{
-			drop_held();
+			queued.fetch_sub(size + message_overhead, std::memory_order_acq_rel);
+			if (sock)
+				update_flow();
 		}
 
 		protected:
@@ -443,12 +363,6 @@ namespace {
 		{
 			if (sock)
 				update_flow();
-		}
-
-		void dropped(event& ev) override
-		{
-			if (ev.kind == event_kind::Message)
-				queued.fetch_sub(ev.size + message_overhead, std::memory_order_acq_rel);
 		}
 	};
 
@@ -528,10 +442,10 @@ namespace {
 								   InstanceMethod<&socket_wrap::send>("send"),
 								   InstanceMethod<&socket_wrap::sendv>("sendv"),
 								   InstanceMethod<&socket_wrap::close>("close"),
-								   InstanceMethod<&socket_wrap::pause>("pause"),
-								   InstanceMethod<&socket_wrap::resume>("resume"),
 								   InstanceMethod<&socket_wrap::set_high_water_mark>("setHighWaterMark"),
 								   InstanceMethod<&socket_wrap::queued_bytes>("queuedBytes"),
+								   InstanceMethod<&socket_wrap::retain>("retain"),
+								   InstanceMethod<&socket_wrap::release_bytes>("release"),
 								   InstanceMethod<&socket_wrap::good>("good"),
 								   InstanceMethod<&socket_wrap::max_message_size>("maxMessageSize"),
 								   InstanceMethod<&socket_wrap::ref>("ref"),
@@ -649,20 +563,7 @@ namespace {
 		{
 			if (!check(info))
 				return info.Env().Undefined();
-			state->closing();
 			return Napi::Number::New(info.Env(), int32_t(state->sock->close()));
-		}
-
-		void pause(const Napi::CallbackInfo& info)
-		{
-			if (check(info))
-				state->set_paused(true);
-		}
-
-		void resume(const Napi::CallbackInfo& info)
-		{
-			if (check(info))
-				state->set_paused(false);
 		}
 
 		void set_high_water_mark(const Napi::CallbackInfo& info)
@@ -675,6 +576,20 @@ namespace {
 			if (!(v >= 1))
 				NAPI_THROW_VOID(Napi::RangeError::New(info.Env(), "highWaterMark must be at least 1"));
 			state->high_water.store(v >= 9007199254740992.0 ? SIZE_MAX : size_t(v), std::memory_order_relaxed);
+		}
+
+		// A listener's promise for a message is pending: keep counting its bytes.
+		void retain(const Napi::CallbackInfo& info)
+		{
+			if (check(info) && info.Length() > 0 && info[0].IsNumber())
+				state->retain(size_t(info[0].As<Napi::Number>().DoubleValue()));
+		}
+
+		// That promise settled.
+		void release_bytes(const Napi::CallbackInfo& info)
+		{
+			if (check(info) && info.Length() > 0 && info[0].IsNumber())
+				state->release_retained(size_t(info[0].As<Napi::Number>().DoubleValue()));
 		}
 
 		Napi::Value queued_bytes(const Napi::CallbackInfo& info)

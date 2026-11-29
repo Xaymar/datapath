@@ -17,6 +17,7 @@ SPDX-License-Identifier: BSD-3-Clause
 #include <thread>
 #include <vector>
 #include "check.hpp"
+#include "common/receive_flow.hpp"
 #include "common/framing.hpp"
 #include "common/handshake.hpp"
 #include "raw_peer.hpp"
@@ -426,7 +427,7 @@ TEST(pause_backpressures_sender)
 				count = seen.size();
 			}
 			if (count == 1) {
-				raw->pause(); // from the handler: nothing after this message
+				datapath::detail::receive_flow::pause(*raw); // from the handler: nothing after this message
 				first.notify();
 			}
 		});
@@ -464,7 +465,7 @@ TEST(pause_backpressures_sender)
 		CHECK_EQ(seen.size(), size_t(1));
 	}
 	CHECK_EQ(drained.value(), 0);
-	keep->resume();
+	datapath::detail::receive_flow::resume(*keep);
 	auto deadline = std::chrono::steady_clock::now() + 10s;
 	for (;;) {
 		{
@@ -499,7 +500,7 @@ TEST(pause_defers_remote_close)
 	CHECK_EQ(datapath::host(server, name), error::Success);
 	server->on_accept([&](sock_ptr s) {
 		keep = s;
-		s->pause();
+		datapath::detail::receive_flow::pause(*s);
 		s->on_close([&](error) {
 			{
 				std::lock_guard<std::mutex> l(m);
@@ -528,7 +529,7 @@ TEST(pause_defers_remote_close)
 		std::lock_guard<std::mutex> l(m);
 		CHECK(events.empty());
 	}
-	keep->resume();
+	datapath::detail::receive_flow::resume(*keep);
 	CHECK(closed.wait(1));
 	std::lock_guard<std::mutex> l(m);
 	CHECK_EQ(events.size(), size_t(4));
@@ -550,14 +551,14 @@ TEST(close_while_paused)
 	col.attach(*c);
 	CHECK_EQ(c->send("x", 1), error::Success);
 	CHECK(col.received.wait(1));
-	c->pause();
+	datapath::detail::receive_flow::pause(*c);
 	CHECK_EQ(c->send("y", 1), error::Success);
 	std::this_thread::sleep_for(50ms);
 	CHECK_EQ(col.received.value(), 1);
 	CHECK_EQ(c->close(), error::Success);
 	CHECK(col.closed.wait(1));
 	CHECK_EQ(col.close_calls.load(), 1);
-	c->resume(); // harmless after close
+	datapath::detail::receive_flow::resume(*c); // harmless after close
 	std::this_thread::sleep_for(20ms);
 	CHECK_EQ(col.close_calls.load(), 1);
 }
@@ -576,9 +577,9 @@ TEST(pause_resume_churn)
 	std::atomic<bool>  stop{false};
 	std::thread        toggler([&] {
         while (!stop.load()) {
-            c->pause();
+            datapath::detail::receive_flow::pause(*c);
             std::this_thread::yield();
-            c->resume();
+            datapath::detail::receive_flow::resume(*c);
         }
     });
 	for (uint32_t i = 0; i < n; i++) {
@@ -588,7 +589,7 @@ TEST(pause_resume_churn)
 	bool ok = col.received.wait(int(n));
 	stop    = true;
 	toggler.join();
-	c->resume();
+	datapath::detail::receive_flow::resume(*c);
 	if (!ok) {
 		// Tell a lost wake-up (stuck until more data arrives) from a slow run.
 		int before = col.received.value();

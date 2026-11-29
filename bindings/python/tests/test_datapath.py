@@ -499,17 +499,8 @@ def test_recv_queue_is_bounded():
         server.close()
 
 
-def test_pause_resume(pair):
-    _, peer, client = pair
-    with pytest.raises(datapath.TimedOutError):
-        peer.recv(timeout=0.01)
-    peer.pause()
-    threading.Event().wait(0.05)
-    client.send(b"held")
-    with pytest.raises(datapath.TimedOutError):
-        peer.recv(timeout=0.1)
-    peer.resume()
-    assert peer.recv(timeout=T) == b"held"
+def test_recv_high_water_mark_is_validated(pair):
+    _, peer, _ = pair
     with pytest.raises(ValueError):
         peer.recv_high_water_mark = 0
 def test_blocking_api_is_deprecated():

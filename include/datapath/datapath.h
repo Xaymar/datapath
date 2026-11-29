@@ -227,15 +227,6 @@ DATAPATH_C_API datapath_error datapath_socket_set_on_close(datapath_socket* sock
 DATAPATH_C_API datapath_error datapath_socket_set_on_drain(datapath_socket* socket, datapath_drain_fn callback,
 														   void* user, datapath_free_fn user_free);
 
-/* Stop delivering messages (receive backpressure). Thread-safe; from inside
- * the message callback no further message is delivered after the current one.
- * While paused nothing is read from the peer, so its sends return
- * DATAPATH_ERROR_WOULD_BLOCK once its queue is full. A remote close is
- * reported after resuming, behind the messages that came before it. */
-DATAPATH_C_API datapath_error datapath_socket_pause(datapath_socket* socket);
-/* Continue delivering messages, starting with those already received. */
-DATAPATH_C_API datapath_error datapath_socket_resume(datapath_socket* socket);
-
 /* Queue one message. Never blocks, safe from callbacks. Returns
  * DATAPATH_ERROR_TOO_LARGE, _WOULD_BLOCK or _CLOSED when not queued. */
 DATAPATH_C_API datapath_error datapath_socket_send(datapath_socket* socket, const void* data, size_t size);

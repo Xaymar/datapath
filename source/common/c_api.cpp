@@ -347,22 +347,6 @@ datapath_error datapath_socket_set_on_drain(datapath_socket* s, datapath_drain_f
 	});
 }
 
-datapath_error datapath_socket_pause(datapath_socket* s)
-{
-	if (!s)
-		return DATAPATH_ERROR_INVALID_ARGUMENT;
-	s->sock->pause();
-	return DATAPATH_SUCCESS;
-}
-
-datapath_error datapath_socket_resume(datapath_socket* s)
-{
-	if (!s)
-		return DATAPATH_ERROR_INVALID_ARGUMENT;
-	s->sock->resume();
-	return DATAPATH_SUCCESS;
-}
-
 datapath_error datapath_socket_send(datapath_socket* s, const void* data, size_t size)
 {
 	if (!s || (!data && size))
