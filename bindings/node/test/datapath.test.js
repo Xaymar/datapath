@@ -221,7 +221,7 @@ test('a throwing listener does not lose later messages', () => {
 
 test('worker threads can use and tear down sockets', () => {
 	const r = runFixture('worker.js');
-	assert.equal(r.status, 0, r.stderr);
+	assert.equal(r.status, 0, `signal ${r.signal}\n${r.stderr}`);
 	assert.match(r.stdout, /worker done/);
 });
 

@@ -137,6 +137,11 @@ namespace {
 					break;
 				}
 			}
+			{
+				std::lock_guard<std::mutex> l(_lock);
+				if (_done)
+					return; // released by a close event or torn down: flow no longer matters
+			}
 			after_drain();
 		}
 
