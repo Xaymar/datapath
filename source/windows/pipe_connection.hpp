@@ -67,6 +67,7 @@ namespace datapath { namespace windows {
 		std::atomic<bool>            _shm_gone{false};
 		DWORD                        _gone_error = 0;
 		bool                         _shm_allowed;
+		bool                         _shm_zero_copy;
 		size_t                       _shm_size;
 		uint64_t                     _max_queued;
 		io_op                        _wake_op, _space_op;
@@ -123,6 +124,13 @@ namespace datapath { namespace windows {
 		// Client side: messages move through `shm` from now on.
 		void use_shared_memory(std::unique_ptr<shm_channel> shm);
 		datapath::error send(const buffer_view* parts, size_t count) override;
+		bool            set_zero_copy(bool enable) override
+		{
+			if (!_shm)
+				return false;
+			_shm->set_zero_copy(enable);
+			return true;
+		}
 
 		// Whether messages move through shared memory (tests).
 		bool shared_memory_active() const noexcept
