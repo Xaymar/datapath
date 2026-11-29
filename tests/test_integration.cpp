@@ -575,13 +575,17 @@ TEST(pause_resume_churn)
 	col.attach(*c);
 	constexpr uint32_t n = 20000;
 	std::atomic<bool>  stop{false};
-	std::thread        toggler([&] {
-        while (!stop.load()) {
-            datapath::detail::receive_flow::pause(*c);
-            std::this_thread::yield();
-            datapath::detail::receive_flow::resume(*c);
-        }
-    });
+	// Resumed stretches let the read chain make progress: back-to-back toggles
+	// on a 2-vCPU CI runner starved it (16,795 of 20,000 in 10 s, the rest right
+	// after the toggler stopped), which measures scheduling, not correctness.
+	std::thread toggler([&] {
+		while (!stop.load()) {
+			datapath::detail::receive_flow::pause(*c);
+			std::this_thread::yield();
+			datapath::detail::receive_flow::resume(*c);
+			std::this_thread::sleep_for(std::chrono::microseconds(50));
+		}
+	});
 	for (uint32_t i = 0; i < n; i++) {
 		while (c->send(&i, 4) == error::WouldBlock)
 			std::this_thread::yield();
