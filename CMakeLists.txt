@@ -90,6 +90,7 @@ set(DATAPATH_SOURCES
 	source/common/c_api.cpp
 	source/common/connection_base.hpp
 	source/common/detail.hpp
+	source/common/receive_flow.hpp
 	source/common/endian.hpp
 	source/common/framing.hpp
 	source/common/handshake.hpp

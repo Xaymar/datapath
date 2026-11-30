@@ -203,6 +203,8 @@ typedef void (*datapath_message_fn)(void* user, datapath_socket* socket, const u
 /* The connection ended. Called at most once, and never after the socket was
  * released. `reason` is DATAPATH_ERROR_CLOSED for an orderly close. */
 typedef void (*datapath_close_fn)(void* user, datapath_socket* socket, datapath_error reason);
+/* The send queue ran empty after a send returned DATAPATH_ERROR_WOULD_BLOCK. */
+typedef void (*datapath_drain_fn)(void* user, datapath_socket* socket);
 /* Destroys a callback's user data. */
 typedef void (*datapath_free_fn)(void* user);
 
@@ -223,6 +225,10 @@ DATAPATH_C_API datapath_error datapath_socket_set_on_message(datapath_socket* so
 															 void* user, datapath_free_fn user_free);
 /* Set the close callback; NULL `callback` clears it. */
 DATAPATH_C_API datapath_error datapath_socket_set_on_close(datapath_socket* socket, datapath_close_fn callback,
+														   void* user, datapath_free_fn user_free);
+
+/* Set the drain callback; NULL `callback` clears it. */
+DATAPATH_C_API datapath_error datapath_socket_set_on_drain(datapath_socket* socket, datapath_drain_fn callback,
 														   void* user, datapath_free_fn user_free);
 
 /* Queue one message. Never blocks, safe from callbacks. Returns

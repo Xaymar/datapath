@@ -79,6 +79,13 @@ export interface Options {
 	/** Receive buffer per connection, in bytes. Default 256 KiB. */
 	receiveBuffer?: number;
 	/**
+	 * Bytes of received messages that may wait for 'message' listeners before the
+	 * socket stops reading from the peer (each message counts its size plus 64).
+	 * The peer's sends then back up and return false. Applies to every socket a
+	 * server accepts. Default 1 MiB.
+	 */
+	highWaterMark?: number;
+	/**
 	 * Windows, Linux, Android: move messages through shared memory when both ends allow it.
 	 * Default true. A peer that doesn't (or macOS) connects over the pipe or socket.
 	 * `DATAPATH_SHARED_MEMORY=0` or `1` in the environment overrides it.
@@ -112,10 +119,16 @@ export interface HostOptions extends Options {
 export type Data = string | NodeJS.ArrayBufferView | ArrayBuffer;
 
 export interface SocketEvents {
-	/** One complete message. The Buffer is owned by the listener. */
+	/**
+	 * One complete message. The Buffer is owned by the listener. A listener may
+	 * return a promise (be `async`): the message then keeps counting toward
+	 * `highWaterMark` until it settles, so slow async handling backpressures the peer.
+	 */
 	message: [data: Buffer];
 	/** The connection ended. Fires exactly once. `hadError` is false for a regular close. */
 	close: [reason: ErrorCode, hadError: boolean];
+	/** The send queue ran empty after `send()` returned false: send again. */
+	drain: [];
 }
 
 /**
@@ -126,12 +139,18 @@ export declare class Socket extends EventEmitter<SocketEvents> {
 	private constructor();
 	/**
 	 * Queue one message. Never blocks and copies `data`, so it may be reused right away.
-	 * @returns false when the send queue is full (`WouldBlock`); retry later.
+	 * @returns false when the send queue is full (`WouldBlock`): the message was not
+	 * queued; send it again after `'drain'`.
 	 * @throws DatapathError `TooLarge` or `Closed`.
 	 */
 	send(data: Data): boolean;
 	/** Queue one message assembled from several parts. Same results as `send()`. */
 	sendv(parts: readonly Data[]): boolean;
+	/**
+	 * Bytes of received messages waiting to be emitted, plus those whose listener
+	 * returned a promise that has not settled yet (size + 64 each).
+	 */
+	readonly receiveQueueBytes: number;
 	/** Close the connection; `'close'` follows asynchronously. */
 	close(): this;
 	/** True until the connection is closed. */

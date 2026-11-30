@@ -17,7 +17,17 @@ SPDX-License-Identifier: BSD-3-Clause
 //
 // Events pushed before JavaScript attached its dispatcher (an accepted socket
 // whose JS object does not exist yet) wait in the queue until attach().
+//
+// Backpressure: a socket's queue is bounded by a high-water mark in bytes. Once
+// the messages waiting for the JS thread reach it, the I/O thread pauses the
+// native socket, which stops reading from the peer; its sends then back up and
+// return WouldBlock to it. The JS thread resumes reading once it has dispatched
+// them. A peer that sends faster than JavaScript handles messages therefore
+// cannot grow this process's memory without bound. A message whose 'message'
+// listener returned a promise keeps counting (socket.retain/release) until
+// that promise settles.
 
+#include <atomic>
 #include <cstring>
 #include <datapath/datapath.hpp>
 #include <memory>
@@ -26,18 +36,25 @@ SPDX-License-Identifier: BSD-3-Clause
 #include <string>
 #include <utility>
 #include <vector>
+#include "common/receive_flow.hpp"
 
 namespace {
 	enum class event_kind : int32_t {
 		Message = 0,
 		Close   = 1,
 		Accept  = 2,
+		Drain   = 3,
 	};
 
 	class socket_state;
 
 	// Messages up to this size are copied into a regular Buffer on the JS thread.
 	constexpr size_t copy_threshold = size_t(64) * 1024;
+
+	// Default receive high-water mark, and what each message counts on top of
+	// its payload (so that a flood of empty messages is bounded too).
+	constexpr size_t default_high_water = size_t(1) << 20;
+	constexpr size_t message_overhead   = 64;
 
 	struct event {
 		explicit event(event_kind k) : kind(k) {}
@@ -109,22 +126,31 @@ namespace {
 					// A listener threw. Keep the remaining events for the next
 					// wake-up and let Node report the exception.
 					std::lock_guard<std::mutex> l(_lock);
+					if (_done)
+						return; // released by a close event of this batch
 					_events.insert(_events.begin(), std::make_move_iterator(batch.begin() + i + 1),
 								   std::make_move_iterator(batch.end()));
 					if (!_events.empty() && _live) {
 						_signaled = true;
 						napi_call_threadsafe_function(_tsfn, nullptr, napi_tsfn_nonblocking);
 					}
-					return;
+					break;
 				}
 			}
+			{
+				std::lock_guard<std::mutex> l(_lock);
+				if (_done)
+					return; // released by a close event or torn down: flow no longer matters
+			}
+			after_drain();
 		}
 
 		protected:
 		// Convert one event and call the JS dispatcher. Returns false if it threw.
 		virtual bool dispatch(napi_env env, napi_value js_cb, napi_value recv, event& ev) = 0;
 		virtual void on_finalize() {}
-
+		// JS thread, after a batch was dispatched.
+		virtual void after_drain() {}
 		public:
 		virtual ~channel() = default;
 
@@ -201,6 +227,31 @@ namespace {
 		std::shared_ptr<datapath::socket> sock;
 		bool                              receiving = false;
 
+		// Bytes of messages queued for the JS thread (payload + message_overhead).
+		std::atomic<size_t> queued{0};
+		std::atomic<size_t> high_water{default_high_water};
+
+		private:
+		// Flow state; flow_lock orders pause()/resume() calls on the native socket.
+		std::mutex flow_lock;
+		bool       native_paused = false; // sock->pause() is in effect
+
+		// Pause the native socket while the queue (including messages whose
+		// listener promise is pending) is at the high-water mark; resume it otherwise.
+		void update_flow()
+		{
+			std::lock_guard<std::mutex> l(flow_lock);
+			bool want = queued.load(std::memory_order_acquire) >= high_water.load(std::memory_order_relaxed);
+			if (want == native_paused)
+				return;
+			native_paused = want;
+			if (want)
+				datapath::detail::receive_flow::pause(*sock);
+			else
+				datapath::detail::receive_flow::resume(*sock);
+		}
+
+		public:
 		explicit socket_state(std::shared_ptr<datapath::socket> s) : sock(std::move(s)) {}
 
 		~socket_state() override
@@ -222,6 +273,10 @@ namespace {
 					self->push(std::move(ev));
 				}
 			});
+			st->sock->on_drain([weak]() {
+				if (auto self = weak.lock())
+					self->push(event{event_kind::Drain});
+			});
 			return st;
 		}
 
@@ -240,9 +295,31 @@ namespace {
 					ev.data.reset(new uint8_t[size]);
 					std::memcpy(ev.data.get(), data, size);
 				}
-				ev.size = size;
-				self->push(std::move(ev));
+				ev.size     = size;
+				size_t cost = size + message_overhead;
+				size_t now  = self->queued.fetch_add(cost, std::memory_order_acq_rel) + cost;
+				if (!self->push(std::move(ev))) {
+					self->queued.fetch_sub(cost, std::memory_order_acq_rel);
+					return;
+				}
+				if (now >= self->high_water.load(std::memory_order_relaxed))
+					self->update_flow(); // stop reading until JavaScript caught up
 			});
+		}
+
+		// JS thread: a 'message' listener returned a promise for a message of
+		// `size` bytes. Its bytes count toward the high-water mark until
+		// release_retained(); after_drain() applies the new total.
+		void retain(size_t size)
+		{
+			queued.fetch_add(size + message_overhead, std::memory_order_acq_rel);
+		}
+
+		void release_retained(size_t size)
+		{
+			queued.fetch_sub(size + message_overhead, std::memory_order_acq_rel);
+			if (sock)
+				update_flow();
 		}
 
 		protected:
@@ -253,6 +330,7 @@ namespace {
 			bool close = false;
 			if (ev.kind == event_kind::Message) {
 				size_t size = ev.size;
+				queued.fetch_sub(size + message_overhead, std::memory_order_acq_rel);
 				try {
 					if (size <= copy_threshold) {
 						// Small: a copy into a V8-owned buffer is cheaper than an
@@ -266,6 +344,8 @@ namespace {
 				} catch (const Napi::Error&) {
 					return false;
 				}
+			} else if (ev.kind == event_kind::Drain) {
+				napi_get_undefined(env, &args[1]);
 			} else {
 				napi_create_int32(env, int32_t(ev.reason), &args[1]);
 				close = true;
@@ -282,6 +362,12 @@ namespace {
 			// Env teardown (worker exit, process.exit): stop the connection.
 			if (sock)
 				sock->close();
+		}
+
+		void after_drain() override
+		{
+			if (sock)
+				update_flow();
 		}
 	};
 
@@ -361,6 +447,10 @@ namespace {
 								   InstanceMethod<&socket_wrap::send>("send"),
 								   InstanceMethod<&socket_wrap::sendv>("sendv"),
 								   InstanceMethod<&socket_wrap::close>("close"),
+								   InstanceMethod<&socket_wrap::set_high_water_mark>("setHighWaterMark"),
+								   InstanceMethod<&socket_wrap::queued_bytes>("queuedBytes"),
+								   InstanceMethod<&socket_wrap::retain>("retain"),
+								   InstanceMethod<&socket_wrap::release_bytes>("release"),
 								   InstanceMethod<&socket_wrap::good>("good"),
 								   InstanceMethod<&socket_wrap::max_message_size>("maxMessageSize"),
 								   InstanceMethod<&socket_wrap::ref>("ref"),
@@ -479,6 +569,39 @@ namespace {
 			if (!check(info))
 				return info.Env().Undefined();
 			return Napi::Number::New(info.Env(), int32_t(state->sock->close()));
+		}
+
+		void set_high_water_mark(const Napi::CallbackInfo& info)
+		{
+			if (!check(info))
+				return;
+			if (info.Length() < 1 || !info[0].IsNumber())
+				NAPI_THROW_VOID(Napi::TypeError::New(info.Env(), "highWaterMark must be a number"));
+			double v = info[0].As<Napi::Number>().DoubleValue();
+			if (!(v >= 1))
+				NAPI_THROW_VOID(Napi::RangeError::New(info.Env(), "highWaterMark must be at least 1"));
+			state->high_water.store(v >= 9007199254740992.0 ? SIZE_MAX : size_t(v), std::memory_order_relaxed);
+		}
+
+		// A listener's promise for a message is pending: keep counting its bytes.
+		void retain(const Napi::CallbackInfo& info)
+		{
+			if (check(info) && info.Length() > 0 && info[0].IsNumber())
+				state->retain(size_t(info[0].As<Napi::Number>().DoubleValue()));
+		}
+
+		// That promise settled.
+		void release_bytes(const Napi::CallbackInfo& info)
+		{
+			if (check(info) && info.Length() > 0 && info[0].IsNumber())
+				state->release_retained(size_t(info[0].As<Napi::Number>().DoubleValue()));
+		}
+
+		Napi::Value queued_bytes(const Napi::CallbackInfo& info)
+		{
+			if (!check(info))
+				return info.Env().Undefined();
+			return Napi::Number::New(info.Env(), double(state->queued.load(std::memory_order_relaxed)));
 		}
 
 		Napi::Value good(const Napi::CallbackInfo& info)

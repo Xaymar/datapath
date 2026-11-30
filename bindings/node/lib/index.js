@@ -48,6 +48,7 @@ const codes = Object.freeze({
 const EV_MESSAGE = 0;
 const EV_CLOSE = 1;
 const EV_ACCEPT = 2;
+const EV_DRAIN = 3;
 
 function codeName(errno) {
 	return native.errorName(errno);
@@ -77,18 +78,27 @@ class Context {
 	}
 }
 
+function checkHighWaterMark(value) {
+	if (value === undefined) return undefined;
+	if (typeof value !== 'number' || !(value >= 1)) {
+		throw new RangeError('options.highWaterMark must be a number >= 1 (bytes)');
+	}
+	return value;
+}
+
 class Socket extends EventEmitter {
 	#native;
 	#open = true;
 	#reading = false;
 
 	/** @internal Created by connect() and Server; not for direct use. */
-	constructor(nativeSocket) {
+	constructor(nativeSocket, highWaterMark) {
 		super();
 		if (!(nativeSocket instanceof native.NativeSocket)) {
 			throw new TypeError('use datapath.connect() to create a Socket');
 		}
 		this.#native = nativeSocket;
+		if (highWaterMark !== undefined) this.#native.setHighWaterMark(highWaterMark);
 		// Receiving starts with the first 'message' listener, like the C++ API's
 		// first on_message(); until then messages wait in the kernel.
 		this.on('newListener', (event) => {
@@ -99,7 +109,9 @@ class Socket extends EventEmitter {
 		});
 		this.#native.attach((kind, payload) => {
 			if (kind === EV_MESSAGE) {
-				this.emit('message', payload);
+				this.#deliver(payload);
+			} else if (kind === EV_DRAIN) {
+				this.emit('drain');
 			} else if (kind === EV_CLOSE) {
 				this.#open = false;
 				const reason = codeName(payload);
@@ -108,7 +120,33 @@ class Socket extends EventEmitter {
 		});
 	}
 
-	/** Queue one message. Returns false when the send queue is full (WouldBlock). */
+	// Like emit('message'), but a listener that returns a promise keeps the
+	// message counting toward the high-water mark until the promise settles, so
+	// async handlers get backpressure too. A rejection still surfaces as an
+	// unhandled rejection, as it would with emit().
+	#deliver(data) {
+		const listeners = this.rawListeners('message');
+		for (let i = 0; i < listeners.length; i++) {
+			const result = Reflect.apply(listeners[i], this, [data]);
+			if (result !== null && typeof result === 'object' && typeof result.then === 'function') {
+				const size = data.length;
+				const native = this.#native;
+				native.retain(size);
+				let released = false;
+				const release = () => {
+					if (released) return;
+					released = true;
+					native.release(size);
+				};
+				Promise.resolve(result).finally(release);
+			}
+		}
+	}
+
+	/**
+	 * Queue one message. Returns false when the send queue is full (WouldBlock):
+	 * the message was not queued; send it again after 'drain'.
+	 */
 	send(data) {
 		return this.#result(this.#native.send(data));
 	}
@@ -122,6 +160,15 @@ class Socket extends EventEmitter {
 		if (errno === codes.Success) return true;
 		if (errno === codes.WouldBlock) return false;
 		throw new DatapathError(errno, 'send failed');
+	}
+
+	/**
+	 * Bytes of received messages waiting to be emitted or held by a pending
+	 * listener promise (each message counts its size plus a small fixed
+	 * overhead). Reading stops while this is at or above the high-water mark.
+	 */
+	get receiveQueueBytes() {
+		return this.#native.queuedBytes();
 	}
 
 	/** Close the connection. 'close' follows asynchronously. */
@@ -158,12 +205,12 @@ class Server extends EventEmitter {
 	#open = true;
 
 	/** @internal Created by host(); not for direct use. */
-	constructor(nativeServer) {
+	constructor(nativeServer, highWaterMark) {
 		super();
 		this.#native = nativeServer;
 		this.#native.attach((kind, nativeSocket) => {
 			if (kind !== EV_ACCEPT) return;
-			const socket = new Socket(nativeSocket);
+			const socket = new Socket(nativeSocket, highWaterMark);
 			if (!this.#open || this.listenerCount('connection') === 0) {
 				socket.close();
 				return;
@@ -197,16 +244,16 @@ class Server extends EventEmitter {
 }
 
 function splitOptions(options) {
-	if (options === undefined || options === null) return [{}, undefined];
+	if (options === undefined || options === null) return [{}, undefined, undefined];
 	if (typeof options !== 'object') throw new TypeError('options must be an object');
-	const { context, ...rest } = options;
-	return [rest, Context._native(context)];
+	const { context, highWaterMark, ...rest } = options;
+	return [rest, Context._native(context), checkHighWaterMark(highWaterMark)];
 }
 
 /** Connect to a server. Resolves once the handshake completed. */
 async function connect(path, options) {
 	if (typeof path !== 'string') throw new TypeError('path must be a string');
-	const [opts, ctx] = splitOptions(options);
+	const [opts, ctx, highWaterMark] = splitOptions(options);
 	let nativeSocket;
 	try {
 		nativeSocket = await native.connect(path, opts, ctx);
@@ -214,7 +261,7 @@ async function connect(path, options) {
 		if (typeof errno === 'number') throw new DatapathError(errno, `connect to "${path}" failed`);
 		throw errno;
 	}
-	return new Socket(nativeSocket);
+	return new Socket(nativeSocket, highWaterMark);
 }
 
 /** Host a server at `path`. Throws a DatapathError when it cannot. */
@@ -224,10 +271,10 @@ function host(path, options, onConnection) {
 		options = undefined;
 	}
 	if (typeof path !== 'string') throw new TypeError('path must be a string');
-	const [opts, ctx] = splitOptions(options);
+	const [opts, ctx, highWaterMark] = splitOptions(options);
 	const result = native.host(path, opts, ctx);
 	if (typeof result === 'number') throw new DatapathError(result, `host "${path}" failed`);
-	const server = new Server(result);
+	const server = new Server(result, highWaterMark);
 	if (onConnection) server.on('connection', onConnection);
 	return server;
 }

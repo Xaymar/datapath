@@ -16,6 +16,7 @@ SPDX-License-Identifier: BSD-3-Clause
 namespace datapath {
 	namespace detail {
 		class connection;
+		struct receive_flow;
 	}
 
 	struct buffer_view {
@@ -28,6 +29,10 @@ namespace datapath {
 	// Called exactly once, on an I/O thread, when the connection ends.
 	using close_handler = std::function<void(datapath::error reason)>;
 
+	// Called on an I/O thread once the send queue ran empty after a send()
+	// returned WouldBlock: sending makes progress again.
+	using drain_handler = std::function<void()>;
+
 	// One end of a connection. Destroying the last reference closes the connection.
 #ifdef _MSC_VER
 // C4251 (std::shared_ptr member without dll-interface) is harmless: a C++ API
@@ -37,6 +42,7 @@ namespace datapath {
 #endif
 	class DATAPATH_API socket {
 		std::shared_ptr<detail::connection> _impl;
+		friend struct detail::receive_flow; // internal, for the language bindings
 
 		public:
 		explicit socket(std::shared_ptr<detail::connection> impl);
@@ -48,6 +54,8 @@ namespace datapath {
 		// arrive earlier wait in the kernel.
 		void on_message(message_handler handler);
 		void on_close(close_handler handler);
+		// Set the handler called when the send queue ran empty after WouldBlock.
+		void on_drain(drain_handler handler);
 
 		// Queue one message. Thread-safe, never blocks, and is safe to call from
 		// handlers. Returns TooLarge, WouldBlock or Closed when not queued.
